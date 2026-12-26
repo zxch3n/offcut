@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.5](https://github.com/zxch3n/offcut/compare/v0.4.4...v0.4.5) (2026-12-26)
+
+
+### Features
+
+* scan Antigravity brain/*/scratch and ephemeral non-git build caches ([#18](https://github.com/zxch3n/offcut/issues/18)) ([8f109a8](https://github.com/zxch3n/offcut/commit/8f109a85ae292aaf8414675759dcef6115631071))
+
 ## [0.4.4](https://github.com/zxch3n/offcut/compare/v0.4.3...v0.4.4) (2026-12-11)
 
 
