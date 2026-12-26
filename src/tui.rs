@@ -42,8 +42,8 @@ use crate::{
         display_rel_path, display_tilde_path, format_age_compact, format_bytes,
         format_semantic_location, middle_truncate,
     },
-    report::{RepoReport, build_repo_report},
-    scan::{ArtifactMatcher, DirStats, ShardedInodeSet, stream_plan_repo_batches},
+    report::{RepoReport, WorkspaceKind, build_repo_report},
+    scan::{ArtifactKind, ArtifactMatcher, DirStats, ShardedInodeSet, stream_plan_repo_batches},
     sources::{ScanPlan, SourceKind},
 };
 
@@ -902,6 +902,7 @@ impl App {
                     source: item.report.source,
                     repo_root: item.report.repo_root.clone(),
                     path: artifact.path.clone(),
+                    kind: artifact.kind,
                     planned_bytes: artifact.stats.size_bytes,
                     planned_entries: artifact.stats.entries,
                     require_owner_uid: item.report.require_owner_uid,
@@ -1935,18 +1936,22 @@ fn render_footer(frame: &mut Frame, area: Rect, app: &App) {
 }
 
 fn format_git_info(report: &RepoReport) -> String {
-    report
-        .head
-        .as_ref()
-        .map(|head| {
-            let short = head.hash.get(0..8).unwrap_or(&head.hash);
-            let date = head.iso8601.get(0..10).unwrap_or(&head.iso8601);
-            match &head.branch {
-                Some(b) => format!("@{b} · {date} {short}"),
-                None => format!("{date} {short}"),
-            }
-        })
-        .unwrap_or_else(|| "no commits".to_string())
+    match report.kind {
+        WorkspaceKind::GitRepo => report
+            .head
+            .as_ref()
+            .map(|head| {
+                let short = head.hash.get(0..8).unwrap_or(&head.hash);
+                let date = head.iso8601.get(0..10).unwrap_or(&head.iso8601);
+                match &head.branch {
+                    Some(b) => format!("@{b} · {date} {short}"),
+                    None => format!("{date} {short}"),
+                }
+            })
+            .unwrap_or_else(|| "no commits".to_string()),
+        WorkspaceKind::CargoTargetDir => "standalone cargo target".to_string(),
+        WorkspaceKind::EphemeralProject => "non-git scratch project".to_string(),
+    }
 }
 
 fn source_color(source: SourceKind) -> Color {
@@ -2628,6 +2633,7 @@ fn spawn_clean_worker(
                     source: SourceKind::Root,
                     repo_root: PathBuf::new(),
                     path: PathBuf::new(),
+                    kind: ArtifactKind::GitIgnored,
                     planned_bytes: 0,
                     planned_entries: 0,
                     require_owner_uid: false,
@@ -2694,10 +2700,12 @@ mod tests {
             source,
             source_root: PathBuf::from("/"),
             repo_root: PathBuf::from(repo),
+            kind: WorkspaceKind::GitRepo,
             head: None,
             artifacts: vec![
                 ArtifactRecord {
                     path: PathBuf::from(format!("{repo}/target")),
+                    kind: ArtifactKind::GitIgnored,
                     stats: DirStats {
                         size_bytes: bytes,
                         newest_mtime: Some(mtime),
@@ -2706,6 +2714,7 @@ mod tests {
                 },
                 ArtifactRecord {
                     path: PathBuf::from(format!("{repo}/node_modules")),
+                    kind: ArtifactKind::GitIgnored,
                     stats: DirStats {
                         size_bytes: bytes / 10,
                         newest_mtime: Some(mtime),

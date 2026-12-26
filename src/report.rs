@@ -21,15 +21,24 @@ use crate::{
     },
     git::{GitHead, filter_cleanable_artifacts, git_head},
     scan::{
-        ArtifactMatcher, DirStats, DiscoveredCandidate, ShardedInodeSet, dir_stats_with_dedup,
-        rescan_inside_rejected_dir, scan_plan_candidates,
+        ArtifactKind, ArtifactMatcher, DirStats, DiscoveredCandidate, ShardedInodeSet,
+        dir_stats_with_dedup, has_dot_git, rescan_inside_rejected_dir, scan_plan_candidates,
     },
     sources::{ScanPlan, SourceKind},
 };
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceKind {
+    GitRepo,
+    CargoTargetDir,
+    EphemeralProject,
+}
+
 #[derive(Debug, Clone)]
 pub struct ArtifactRecord {
     pub path: PathBuf,
+    pub kind: ArtifactKind,
     pub stats: DirStats,
 }
 
@@ -38,6 +47,7 @@ pub struct RepoReport {
     pub source: SourceKind,
     pub source_root: PathBuf,
     pub repo_root: PathBuf,
+    pub kind: WorkspaceKind,
     pub head: Option<GitHead>,
     pub artifacts: Vec<ArtifactRecord>,
     pub total_size_bytes: u64,
@@ -205,46 +215,61 @@ pub fn build_repo_report(
     now: SystemTime,
 ) -> Option<RepoReport> {
     let require_owner_uid = repo_candidates.iter().any(|c| c.require_owner_uid);
-    let initial_paths: Vec<PathBuf> = repo_candidates.into_iter().map(|c| c.path).collect();
-    let mut cleanable = filter_cleanable_artifacts(&repo_root, &initial_paths);
+    let mut git_paths: Vec<PathBuf> = Vec::new();
+    let mut non_git_items: Vec<(PathBuf, ArtifactKind)> = Vec::new();
+    for candidate in repo_candidates {
+        match candidate.kind {
+            ArtifactKind::GitIgnored => git_paths.push(candidate.path),
+            other => non_git_items.push((candidate.path, other)),
+        }
+    }
 
-    // If any candidate was rejected (e.g. a tracked `build/` folder), peek inside it
-    // once for nested ignored artifacts like `build/tools/node_modules`.
-    let accepted_set: HashSet<PathBuf> = cleanable.iter().cloned().collect();
-    let mut nested_candidates = Vec::new();
-    for path in &initial_paths {
-        if !accepted_set.contains(path) {
-            let nested = rescan_inside_rejected_dir(
-                &repo_root,
-                path,
-                require_owner_uid,
-                matcher,
-                &plan.exclude_paths,
-            );
-            for c in nested {
-                if c.repo_root == repo_root {
-                    nested_candidates.push(c.path);
+    let mut cleanable: Vec<(PathBuf, ArtifactKind)> = Vec::new();
+    if !git_paths.is_empty() {
+        let mut accepted = filter_cleanable_artifacts(&repo_root, &git_paths);
+        // If any candidate was rejected (e.g. a tracked `build/` folder), peek inside it
+        // once for nested ignored artifacts like `build/tools/node_modules`.
+        let accepted_set: HashSet<PathBuf> = accepted.iter().cloned().collect();
+        let mut nested_candidates = Vec::new();
+        for path in &git_paths {
+            if !accepted_set.contains(path) {
+                let nested = rescan_inside_rejected_dir(
+                    &repo_root,
+                    path,
+                    require_owner_uid,
+                    matcher,
+                    &plan.exclude_paths,
+                );
+                for c in nested {
+                    if c.repo_root == repo_root && c.kind == ArtifactKind::GitIgnored {
+                        nested_candidates.push(c.path);
+                    }
                 }
             }
         }
-    }
-    if !nested_candidates.is_empty() {
-        nested_candidates.sort();
-        nested_candidates.dedup();
-        cleanable.extend(filter_cleanable_artifacts(&repo_root, &nested_candidates));
+        if !nested_candidates.is_empty() {
+            nested_candidates.sort();
+            nested_candidates.dedup();
+            accepted.extend(filter_cleanable_artifacts(&repo_root, &nested_candidates));
+        }
+        cleanable.extend(accepted.into_iter().map(|p| (p, ArtifactKind::GitIgnored)));
     }
 
-    cleanable.sort();
-    cleanable.dedup();
+    if !non_git_items.is_empty() && !has_dot_git(&repo_root) {
+        cleanable.extend(non_git_items);
+    }
+
+    cleanable.sort_by(|(pa, ka), (pb, kb)| pa.cmp(pb).then_with(|| ka.cmp(kb)));
+    cleanable.dedup_by(|a, b| a.0 == b.0);
     if cleanable.is_empty() {
         return None;
     }
 
     let mut artifacts: Vec<ArtifactRecord> = cleanable
         .into_par_iter()
-        .filter_map(|path| {
+        .filter_map(|(path, kind)| {
             let stats = dir_stats_with_dedup(&path, seen_inodes).ok()?;
-            Some(ArtifactRecord { path, stats })
+            Some(ArtifactRecord { path, kind, stats })
         })
         .collect();
 
@@ -259,17 +284,34 @@ pub fn build_repo_report(
             .then_with(|| a.path.cmp(&b.path))
     });
 
+    let workspace_kind = if artifacts.iter().any(|a| a.kind == ArtifactKind::GitIgnored) {
+        WorkspaceKind::GitRepo
+    } else if artifacts
+        .iter()
+        .any(|a| a.kind == ArtifactKind::CargoTargetDir)
+    {
+        WorkspaceKind::CargoTargetDir
+    } else {
+        WorkspaceKind::EphemeralProject
+    };
+
     let total_size_bytes = artifacts.iter().map(|a| a.stats.size_bytes).sum::<u64>();
     let newest_mtime = artifacts.iter().filter_map(|a| a.stats.newest_mtime).max();
     let artifact_paths: Vec<PathBuf> = artifacts.iter().map(|a| a.path.clone()).collect();
     let active_reasons = active_ctx.detect_reasons(&repo_root, &artifact_paths, newest_mtime, now);
-    let head = git_head(&repo_root).ok().flatten();
+    // Never call `git log` for non-git workspaces so it cannot climb up into `$HOME/.git`.
+    let head = if workspace_kind == WorkspaceKind::GitRepo {
+        git_head(&repo_root).ok().flatten()
+    } else {
+        None
+    };
     let (source, source_root) = plan.classify_repo(&repo_root);
 
     Some(RepoReport {
         source,
         source_root,
         repo_root,
+        kind: workspace_kind,
         head,
         artifacts,
         total_size_bytes,
@@ -349,7 +391,7 @@ fn write_scan_report(
         writeln!(
             out,
             "{bold}Scan root:{reset} {}",
-            display_tilde_path(&plan.attribution_roots[0].path)
+            display_tilde_path(&plan.attribution_roots[0].display_path())
         )?;
     } else {
         writeln!(
@@ -396,9 +438,14 @@ fn write_scan_report(
     } else {
         String::new()
     };
+    let heading = if reports.iter().any(|r| r.kind != WorkspaceKind::GitRepo) {
+        "Workspaces with cleanable artifacts"
+    } else {
+        "Repos with gitignored artifacts"
+    };
     writeln!(
         out,
-        "{bold}Repos with gitignored artifacts: {}  Dirs: {}  Total: {}{}{reset}",
+        "{bold}{heading}: {}  Dirs: {}  Total: {}{}{reset}",
         reports.len(),
         total_dirs,
         format_bytes(total_bytes),
@@ -465,14 +512,18 @@ fn write_scan_report(
             continue;
         }
 
-        let head_meta = report
-            .head
-            .as_ref()
-            .map(|head| {
-                let short_hash = head.hash.get(0..8).unwrap_or(&head.hash);
-                format!("{} {short_hash}", head.iso8601)
-            })
-            .unwrap_or_else(|| "no commits".to_string());
+        let head_meta = match report.kind {
+            WorkspaceKind::GitRepo => report
+                .head
+                .as_ref()
+                .map(|head| {
+                    let short_hash = head.hash.get(0..8).unwrap_or(&head.hash);
+                    format!("{} {short_hash}", head.iso8601)
+                })
+                .unwrap_or_else(|| "no commits".to_string()),
+            WorkspaceKind::CargoTargetDir => "cargo target cache".to_string(),
+            WorkspaceKind::EphemeralProject => "non-git scratch project".to_string(),
+        };
 
         writeln!(
             out,
@@ -526,6 +577,7 @@ pub struct JsonSourceSummary {
 pub struct JsonArtifactEntry {
     pub path: String,
     pub relative_path: String,
+    pub kind: ArtifactKind,
     pub size_bytes: u64,
     pub newest_mtime_unix: Option<u64>,
 }
@@ -535,6 +587,7 @@ pub struct JsonRepoEntry {
     pub source: SourceKind,
     pub source_root: String,
     pub repo_root: String,
+    pub kind: WorkspaceKind,
     pub label: String,
     pub total_size_bytes: u64,
     pub newest_mtime_unix: Option<u64>,
@@ -603,6 +656,7 @@ pub fn build_json_scan_report(
                 source: r.source,
                 source_root: r.source_root.display().to_string(),
                 repo_root: r.repo_root.display().to_string(),
+                kind: r.kind,
                 label: format_semantic_location(r.source, &r.source_root, &r.repo_root),
                 total_size_bytes: r.total_size_bytes,
                 newest_mtime_unix: system_time_to_unix(r.newest_mtime),
@@ -616,6 +670,7 @@ pub fn build_json_scan_report(
                     .map(|a| JsonArtifactEntry {
                         path: a.path.display().to_string(),
                         relative_path: display_rel_path(&r.repo_root, &a.path),
+                        kind: a.kind,
                         size_bytes: a.stats.size_bytes,
                         newest_mtime_unix: system_time_to_unix(a.stats.newest_mtime),
                     })
@@ -641,7 +696,7 @@ pub fn build_json_scan_report(
         .iter()
         .map(|r| JsonRootEntry {
             source: r.kind,
-            path: r.path.display().to_string(),
+            path: r.display_path().display().to_string(),
         })
         .collect();
 
