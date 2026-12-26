@@ -265,6 +265,26 @@ mod tests {
             ),
             "Full-E2E · 49325cac"
         );
+        assert_eq!(
+            format_semantic_location(
+                SourceKind::Gemini,
+                Path::new("/u/.gemini/antigravity-cli/brain"),
+                Path::new(
+                    "/u/.gemini/antigravity-cli/brain/49325cac-8056-4046-8589-03b0c5e253bc/scratch/cargo-android"
+                )
+            ),
+            "scratch/cargo-android · 49325cac"
+        );
+        assert_eq!(
+            format_semantic_location(
+                SourceKind::Gemini,
+                Path::new("/u/.gemini/antigravity-cli/brain"),
+                Path::new(
+                    "/u/.gemini/antigravity-cli/brain/49325cac-8056-4046-8589-03b0c5e253bc/scratch/downstream-rust/rust"
+                )
+            ),
+            "scratch/downstream-rust/rust · 49325cac"
+        );
     }
 
     #[test]

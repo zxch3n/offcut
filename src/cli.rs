@@ -12,7 +12,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 
 use crate::{
-    activity::{ActiveContext, available_disk_bytes, macos_local_snapshots_count},
+    activity::{ActiveContext, ActiveReason, available_disk_bytes, macos_local_snapshots_count},
     clean::{execute_delete_with_progress, plan_delete_targets},
     format::{display_tilde_path, format_bytes, render_proportional_bar},
     report::{
@@ -290,7 +290,7 @@ struct CleanArgs {
     #[arg(long, default_value = "1MiB")]
     min_size: ByteSize,
 
-    /// Minimum age in days of the newest artifact modification per repo (0 disables age filtering).
+    /// Minimum age in days of the newest artifact modification per repo (0 disables age and <1h recent_write filtering, while still skipping live process/lock/cwd signals).
     #[arg(long, default_value_t = 180)]
     older_than: u64,
 
@@ -306,7 +306,7 @@ struct CleanArgs {
     #[arg(short = 'y', long)]
     yes: bool,
 
-    /// Also clean repos with live active signals (running process, cargo/git lock, current dir).
+    /// Also clean workspaces flagged active (with --preset or --older-than >= 1, includes <1h recent_write; with --older-than 0, includes live process/lock/cwd signals).
     #[arg(long)]
     include_active: bool,
 
@@ -532,6 +532,7 @@ struct JsonRootDetail {
     source: SourceKind,
     path: String,
     owner_uid_filtered: bool,
+    non_git_artifacts: bool,
 }
 
 fn run_roots(plan: &ScanPlan, json: bool, use_color: bool) -> Result<()> {
@@ -546,8 +547,9 @@ fn run_roots(plan: &ScanPlan, json: bool, use_color: bool) -> Result<()> {
                 .iter()
                 .map(|r| JsonRootDetail {
                     source: r.kind,
-                    path: r.path.display().to_string(),
+                    path: r.display_path().display().to_string(),
                     owner_uid_filtered: r.require_owner_uid,
+                    non_git_artifacts: r.allow_non_git_artifacts,
                 })
                 .collect(),
             reverse_discover_worktrees: plan.reverse_discover_worktrees,
@@ -574,16 +576,17 @@ fn run_roots(plan: &ScanPlan, json: bool, use_color: bool) -> Result<()> {
         } else {
             ""
         };
-        let guard = if root.require_owner_uid {
-            format!(" {dim}(owner-uid only){reset}")
-        } else {
-            String::new()
+        let guard = match (root.require_owner_uid, root.allow_non_git_artifacts) {
+            (true, true) => format!(" {dim}(owner-uid only, +non-git caches){reset}"),
+            (true, false) => format!(" {dim}(owner-uid only){reset}"),
+            (false, true) => format!(" {dim}(+non-git caches){reset}"),
+            (false, false) => String::new(),
         };
         let _ = writeln!(
             out,
             "  {color}[{:<9}]{reset} {}{guard}",
             root.kind.as_str(),
-            display_tilde_path(&root.path)
+            display_tilde_path(&root.display_path())
         );
     }
     let _ = writeln!(out);
@@ -682,16 +685,14 @@ fn run_clean(
     worker_threads: Option<usize>,
 ) -> Result<()> {
     let skipped_active = if !args.include_active {
+        let include_all = CleanArgs {
+            include_active: true,
+            ..args.clone()
+        };
         reports
             .iter()
             .filter(|r| {
-                !r.artifacts.is_empty()
-                    && r.total_size_bytes >= args.min_size.as_u64()
-                    && if args.preset.is_some() {
-                        r.is_active()
-                    } else {
-                        r.has_live_active_signal()
-                    }
+                !matches_clean_filters(r, args, now) && matches_clean_filters(r, &include_all, now)
             })
             .count()
     } else {
@@ -699,6 +700,15 @@ fn run_clean(
     };
 
     reports.retain(|report| matches_clean_filters(report, args, now));
+    let recent_write_included =
+        if !args.json && args.preset.is_none() && args.older_than == 0 && !args.include_active {
+            reports
+                .iter()
+                .filter(|r| r.active_reasons.contains(&ActiveReason::RecentWrite))
+                .count()
+        } else {
+            0
+        };
     let targets = plan_delete_targets(reports.iter().map(|report| (report, true)));
 
     if !args.json {
@@ -715,6 +725,11 @@ fn run_clean(
         if skipped_active > 0 {
             eprintln!(
                 "Note: skipped {skipped_active} active workspace(s) (pass --include-active to include them)."
+            );
+        }
+        if recent_write_included > 0 {
+            eprintln!(
+                "Note: --older-than 0 disables age/recent_write filtering; {recent_write_included} workspace(s) modified <1h ago are included (live process/lock/cwd signals remain skipped)."
             );
         }
     }
@@ -884,7 +899,10 @@ fn run_clean(
 mod tests {
     use super::*;
     use crate::{
-        activity::ActiveReason, report::ArtifactRecord, scan::DirStats, sources::SourceKind,
+        activity::ActiveReason,
+        report::{ArtifactRecord, WorkspaceKind},
+        scan::{ArtifactKind, DirStats},
+        sources::SourceKind,
     };
     use std::time::Duration;
 
@@ -904,9 +922,11 @@ mod tests {
             source: SourceKind::Root,
             source_root: PathBuf::from("."),
             repo_root: PathBuf::from("repo"),
+            kind: WorkspaceKind::GitRepo,
             head: None,
             artifacts: vec![ArtifactRecord {
                 path: PathBuf::from("repo/target"),
+                kind: ArtifactKind::GitIgnored,
                 stats: DirStats::default(),
             }],
             total_size_bytes: 1,
@@ -950,9 +970,11 @@ mod tests {
             source: SourceKind::Gemini,
             source_root: PathBuf::from("/gemini"),
             repo_root: PathBuf::from("/gemini/wt1"),
+            kind: WorkspaceKind::GitRepo,
             head: None,
             artifacts: vec![ArtifactRecord {
                 path: PathBuf::from("/gemini/wt1/target"),
+                kind: ArtifactKind::GitIgnored,
                 stats: DirStats::default(),
             }],
             total_size_bytes: 1024,
@@ -970,6 +992,74 @@ mod tests {
         let mut active_repo = base.clone();
         active_repo.active_reasons = vec![ActiveReason::RunningProcess];
         assert!(!matches_clean_filters(&active_repo, &args, now));
+    }
+
+    #[test]
+    fn clean_filters_distinguish_recent_write_from_live_signals() {
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(100 * 86_400);
+        let make = |age_secs: u64, reasons: Vec<ActiveReason>| RepoReport {
+            source: SourceKind::Gemini,
+            source_root: PathBuf::from("/gemini"),
+            repo_root: PathBuf::from("/gemini/wt1"),
+            kind: WorkspaceKind::GitRepo,
+            head: None,
+            artifacts: vec![ArtifactRecord {
+                path: PathBuf::from("/gemini/wt1/target"),
+                kind: ArtifactKind::GitIgnored,
+                stats: DirStats::default(),
+            }],
+            total_size_bytes: 1024,
+            newest_mtime: Some(now - Duration::from_secs(age_secs)),
+            active_reasons: reasons,
+            require_owner_uid: false,
+        };
+
+        let older_zero = CleanArgs {
+            min_size: ByteSize(1),
+            older_than: 0,
+            preset: None,
+            dry_run: true,
+            yes: false,
+            include_active: false,
+            json: false,
+        };
+        let older_zero_include = CleanArgs {
+            include_active: true,
+            ..older_zero.clone()
+        };
+        let older_one = CleanArgs {
+            older_than: 1,
+            ..older_zero.clone()
+        };
+        let preset_1d = CleanArgs {
+            preset: Some(CleanPreset::Ephemeral1d),
+            ..older_zero.clone()
+        };
+
+        let recent_only = make(60, vec![ActiveReason::RecentWrite]);
+        assert!(matches_clean_filters(&recent_only, &older_zero, now));
+        assert!(!matches_clean_filters(&recent_only, &older_one, now));
+        assert!(!matches_clean_filters(&recent_only, &preset_1d, now));
+
+        let recent_old_mtime = make(2 * 86_400, vec![ActiveReason::RecentWrite]);
+        assert!(!matches_clean_filters(&recent_old_mtime, &preset_1d, now));
+        assert!(matches_clean_filters(&recent_old_mtime, &older_zero, now));
+
+        for live in [
+            ActiveReason::RunningProcess,
+            ActiveReason::CargoLock,
+            ActiveReason::GitLock,
+            ActiveReason::CurrentDir,
+        ] {
+            let live_report = make(2 * 86_400, vec![live]);
+            assert!(!matches_clean_filters(&live_report, &older_zero, now));
+            assert!(matches_clean_filters(
+                &live_report,
+                &older_zero_include,
+                now
+            ));
+            assert!(!matches_clean_filters(&live_report, &preset_1d, now));
+        }
     }
 
     #[test]

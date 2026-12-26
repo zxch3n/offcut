@@ -7,7 +7,7 @@ description: Safely scan and clean old, Git-ignored build folders (node_modules,
 
 `offcut` is a fast Rust CLI that finds and deletes **only** well-known build and cache directories (`target/`, `node_modules/`, `.next/`, `build/`, `.venv/`, etc.) that are **both** ignored by Git (`git check-ignore`) **and** contain **zero tracked files** (`git ls-files`).
 
-It automatically discovers the current workspace, linked Git worktrees, AI coding agent worktree directories (`lody`, `gemini`, `codex`, `cursor`, `claude`, `windsurf`, `conductor`, `superset`, `t3`, `emdash`, `opencode`, `vibe`), and `/tmp` & `/var/tmp` (owned by the current user only), and protects `[active]` workspaces (running processes, Cargo/Git locks, current directory, recent edits `<1h`).
+It automatically discovers the current workspace, linked Git worktrees, AI coding agent worktree directories (`lody`, `gemini` incl. Antigravity `brain/*/scratch` strictly limited to `*/scratch`, `codex`, `cursor`, `claude`, `windsurf`, `conductor`, `superset`, `t3`, `emdash`, `opencode`, `vibe`), and `/tmp` & `/var/tmp` (owned by the current user only), and protects `[active]` workspaces (running processes, Cargo/Git locks, current directory, recent edits `<1h`). Inside ephemeral scratch/tmp roots only (never `--root` or `--cwd-only`), it also safely detects standalone `CARGO_TARGET_DIR` caches (`CACHEDIR.TAG` + Cargo markers) and manifest-backed non-git project build folders (`target/`, `node_modules/`, `.next/`, `.build/`, etc.).
 
 ## How to invoke
 
@@ -54,7 +54,7 @@ $CMD clean --preset ephemeral-1d --dry-run
 #   --preset old-30d        (non-active repos across all sources >= 30 days old)
 ```
 
-> **Note:** Running `clean --older-than N` without `--preset` or `--source` also includes the current workspace (`cwd`), not just agent/tmp directories.
+> **Note:** Running `clean --older-than N` without `--preset` or `--source` also includes the current workspace (`cwd`), not just agent/tmp directories. Passing `--older-than 0` disables age-based filtering including the `<1h` `recent_write` guard, while still skipping live signals (`running_process`, `cargo_lock`, `git_lock`, `current_dir`) unless `--include-active` is passed; `--preset` and `--older-than >= 1` skip all active workspaces including `recent_write`.
 
 Ask the user for explicit confirmation before executing deletion.
 

@@ -14,6 +14,7 @@ use crate::{
     activity::{available_disk_bytes, macos_local_snapshots_count},
     git::filter_cleanable_artifacts,
     report::RepoReport,
+    scan::{ArtifactKind, is_ephemeral_project_artifact, is_standalone_cargo_target_dir},
     sources::SourceKind,
 };
 
@@ -38,6 +39,7 @@ pub struct DeleteTarget {
     pub source: SourceKind,
     pub repo_root: PathBuf,
     pub path: PathBuf,
+    pub kind: ArtifactKind,
     pub planned_bytes: u64,
     pub planned_entries: u64,
     pub require_owner_uid: bool,
@@ -81,6 +83,7 @@ where
                 source: report.source,
                 repo_root: report.repo_root.clone(),
                 path: artifact.path.clone(),
+                kind: artifact.kind,
                 planned_bytes: artifact.stats.size_bytes,
                 planned_entries: artifact.stats.entries,
                 require_owner_uid: report.require_owner_uid,
@@ -183,8 +186,9 @@ where
             emit_progress(on_progress, processed, total, summary);
         };
 
-    // Phase 1: Fast local metadata & blocked-path check, grouping valid targets by repo_root.
-    let mut by_repo: HashMap<&Path, Vec<&DeleteTarget>> = HashMap::new();
+    // Phase 1: Fast local metadata & blocked-path check, splitting git vs non-git targets.
+    let mut git_by_repo: HashMap<&Path, Vec<&DeleteTarget>> = HashMap::new();
+    let mut non_git_targets: Vec<&DeleteTarget> = Vec::new();
     for target in targets {
         if should_cancel() {
             break;
@@ -201,12 +205,17 @@ where
             continue;
         }
         match verify_target_metadata(&target.path, target.require_owner_uid) {
-            Ok(TargetCheck::Ready) => {
-                by_repo
-                    .entry(target.repo_root.as_path())
-                    .or_default()
-                    .push(target);
-            }
+            Ok(TargetCheck::Ready) => match target.kind {
+                ArtifactKind::GitIgnored => {
+                    git_by_repo
+                        .entry(target.repo_root.as_path())
+                        .or_default()
+                        .push(target);
+                }
+                ArtifactKind::CargoTargetDir | ArtifactKind::EphemeralProjectArtifact => {
+                    non_git_targets.push(target);
+                }
+            },
             Ok(TargetCheck::Missing) => {
                 apply_outcome(TargetOutcome::Skipped, &mut summary, &mut on_progress);
             }
@@ -220,7 +229,7 @@ where
         }
     }
 
-    if should_cancel() || by_repo.is_empty() {
+    if should_cancel() || (git_by_repo.is_empty() && non_git_targets.is_empty()) {
         return summary;
     }
 
@@ -230,10 +239,11 @@ where
         .ok();
 
     // Phase 2: Batched, parallel Git verification (`git check-ignore` + `git ls-files`)
-    // — at most 2 `git` calls per repo instead of 2 per artifact directory.
-    let repo_batches: Vec<(&Path, Vec<&DeleteTarget>)> = by_repo.into_iter().collect();
+    // — at most 2 `git` calls per repo — plus re-verification of non-git fingerprints right
+    // before deletion.
+    let repo_batches: Vec<(&Path, Vec<&DeleteTarget>)> = git_by_repo.into_iter().collect();
     let verify_all = || {
-        repo_batches
+        let mut results: Vec<(&DeleteTarget, bool)> = repo_batches
             .par_iter()
             .flat_map_iter(|(repo_root, repo_targets)| {
                 if should_cancel() {
@@ -251,7 +261,27 @@ where
                     .map(|target| (*target, cleanable.contains(&target.path)))
                     .collect::<Vec<_>>()
             })
-            .collect::<Vec<(&DeleteTarget, bool)>>()
+            .collect();
+
+        let non_git_results: Vec<(&DeleteTarget, bool)> = non_git_targets
+            .par_iter()
+            .filter_map(|target| {
+                if should_cancel() {
+                    return None;
+                }
+                let is_cleanable = match target.kind {
+                    ArtifactKind::CargoTargetDir => is_standalone_cargo_target_dir(&target.path),
+                    ArtifactKind::EphemeralProjectArtifact => {
+                        is_ephemeral_project_artifact(&target.repo_root, &target.path)
+                    }
+                    ArtifactKind::GitIgnored => false,
+                };
+                Some((*target, is_cleanable))
+            })
+            .collect();
+
+        results.extend(non_git_results);
+        results
     };
 
     let verified_results = match &pool {
@@ -567,8 +597,11 @@ fn verify_target_metadata(path: &Path, require_owner_uid: bool) -> anyhow::Resul
 }
 
 fn is_blocked_path(path: &Path) -> bool {
-    path.file_name()
-        .is_some_and(|name| name == OsStr::new(".git"))
+    path.file_name().is_some_and(|name| {
+        name == OsStr::new(".git")
+            || name == OsStr::new(".system_generated")
+            || name == OsStr::new(".user_uploaded")
+    })
 }
 
 #[cfg(test)]
@@ -623,5 +656,102 @@ mod tests {
         assert!(outside.join("precious.txt").exists());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn non_git_targets_are_reverified_before_deletion() {
+        let base =
+            std::env::temp_dir().join(format!("offcut-clean-nongit-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let cargo_tag = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n";
+        let cargo_valid = base.join("cargo-android");
+        fs::create_dir_all(cargo_valid.join("debug")).unwrap();
+        fs::write(cargo_valid.join("CACHEDIR.TAG"), cargo_tag).unwrap();
+
+        let cargo_missing_tag = base.join("cargo-stale");
+        fs::create_dir_all(cargo_missing_tag.join("debug")).unwrap();
+
+        let proj_valid = base.join("proj-valid");
+        fs::create_dir_all(proj_valid.join("node_modules")).unwrap();
+        fs::write(proj_valid.join("package.json"), "{}\n").unwrap();
+
+        let proj_missing_manifest = base.join("proj-no-manifest");
+        fs::create_dir_all(proj_missing_manifest.join("node_modules")).unwrap();
+
+        let proj_turned_git = base.join("proj-turned-git");
+        fs::create_dir_all(proj_turned_git.join("target")).unwrap();
+        fs::create_dir_all(proj_turned_git.join(".git")).unwrap();
+        fs::write(proj_turned_git.join("Cargo.toml"), "[package]\n").unwrap();
+
+        let targets = vec![
+            DeleteTarget {
+                source: SourceKind::Gemini,
+                repo_root: cargo_valid.clone(),
+                path: cargo_valid.clone(),
+                kind: ArtifactKind::CargoTargetDir,
+                planned_bytes: 0,
+                planned_entries: 1,
+                require_owner_uid: false,
+            },
+            DeleteTarget {
+                source: SourceKind::Gemini,
+                repo_root: cargo_missing_tag.clone(),
+                path: cargo_missing_tag.clone(),
+                kind: ArtifactKind::CargoTargetDir,
+                planned_bytes: 0,
+                planned_entries: 1,
+                require_owner_uid: false,
+            },
+            DeleteTarget {
+                source: SourceKind::Gemini,
+                repo_root: proj_valid.clone(),
+                path: proj_valid.join("node_modules"),
+                kind: ArtifactKind::EphemeralProjectArtifact,
+                planned_bytes: 0,
+                planned_entries: 1,
+                require_owner_uid: false,
+            },
+            DeleteTarget {
+                source: SourceKind::Gemini,
+                repo_root: proj_missing_manifest.clone(),
+                path: proj_missing_manifest.join("node_modules"),
+                kind: ArtifactKind::EphemeralProjectArtifact,
+                planned_bytes: 0,
+                planned_entries: 1,
+                require_owner_uid: false,
+            },
+            DeleteTarget {
+                source: SourceKind::Gemini,
+                repo_root: proj_turned_git.clone(),
+                path: proj_turned_git.join("target"),
+                kind: ArtifactKind::EphemeralProjectArtifact,
+                planned_bytes: 0,
+                planned_entries: 1,
+                require_owner_uid: false,
+            },
+        ];
+
+        let summary = execute_delete_with_progress(&targets, false, Some(2), || false, |_| {});
+        assert_eq!(summary.deleted_paths, 2);
+        assert_eq!(summary.skipped_paths, 3);
+        assert!(summary.errors.is_empty());
+
+        assert!(!cargo_valid.exists());
+        assert!(cargo_missing_tag.exists());
+        assert!(!proj_valid.join("node_modules").exists());
+        assert!(proj_valid.join("package.json").is_file());
+        assert!(proj_missing_manifest.join("node_modules").exists());
+        assert!(proj_turned_git.join("target").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn blocked_paths_protect_git_and_antigravity_internal_dirs() {
+        assert!(is_blocked_path(Path::new("/repo/.git")));
+        assert!(is_blocked_path(Path::new("/brain/conv/.system_generated")));
+        assert!(is_blocked_path(Path::new("/brain/conv/.user_uploaded")));
+        assert!(!is_blocked_path(Path::new("/brain/conv/scratch/target")));
     }
 }

@@ -95,15 +95,78 @@ impl ActiveContext {
     }
 }
 
-/// Non-blocking advisory flock probe on `<artifact>/.cargo-lock`.
+/// Non-blocking advisory flock probe on `.cargo-lock` inside `artifact_dir`, its
+/// standard profile subdirs (`debug/`, `release/`), and (for standalone `CARGO_TARGET_DIR`s
+/// with `CACHEDIR.TAG`) immediate cross-compile `<triple>/<profile>/.cargo-lock`.
 /// Cargo never deletes `.cargo-lock`, so we MUST test the OS lock rather than `Path::exists()`.
 #[cfg(unix)]
 fn is_cargo_lock_held(artifact_dir: &Path) -> bool {
+    for rel in [".cargo-lock", "debug/.cargo-lock", "release/.cargo-lock"] {
+        if is_lock_file_held(&artifact_dir.join(rel)) {
+            return true;
+        }
+    }
+
+    let tag_path = artifact_dir.join("CACHEDIR.TAG");
+    if std::fs::symlink_metadata(&tag_path)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+        && let Ok(entries) = std::fs::read_dir(artifact_dir)
+    {
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() || !ft.is_dir() {
+                continue;
+            }
+            let child = entry.path();
+            let name = entry.file_name();
+            let name_str = name.to_string_lossy();
+            if !matches!(name_str.as_ref(), "debug" | "release")
+                && is_lock_file_held(&child.join(".cargo-lock"))
+            {
+                return true;
+            }
+            if matches!(
+                name_str.as_ref(),
+                "debug"
+                    | "release"
+                    | "deps"
+                    | "build"
+                    | "incremental"
+                    | "examples"
+                    | "doc"
+                    | "tmp"
+                    | "package"
+                    | ".fingerprint"
+            ) {
+                continue;
+            }
+            if let Ok(sub_entries) = std::fs::read_dir(&child) {
+                for sub in sub_entries.flatten() {
+                    let Ok(sub_ft) = sub.file_type() else {
+                        continue;
+                    };
+                    if sub_ft.is_symlink() || !sub_ft.is_dir() {
+                        continue;
+                    }
+                    if is_lock_file_held(&sub.path().join(".cargo-lock")) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    false
+}
+
+#[cfg(unix)]
+fn is_lock_file_held(lock_path: &Path) -> bool {
     use std::fs::OpenOptions;
     use std::os::unix::io::AsRawFd;
 
-    let lock_path = artifact_dir.join(".cargo-lock");
-    let Ok(file) = OpenOptions::new().read(true).open(&lock_path) else {
+    let Ok(file) = OpenOptions::new().read(true).open(lock_path) else {
         return false;
     };
     let fd = file.as_raw_fd();
@@ -346,5 +409,81 @@ mod tests {
         assert!(available_disk_bytes(&cwd).is_some());
         #[cfg(not(unix))]
         let _ = available_disk_bytes(&cwd);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cargo_lock_detection_checks_profile_and_cross_triple_locks() {
+        use std::fs::OpenOptions;
+        use std::os::unix::io::AsRawFd;
+
+        let base =
+            std::env::temp_dir().join(format!("offcut-cargo-lock-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let debug_dir = base.join("target/debug");
+        let triple_dir = base.join("cargo-android/aarch64-linux-android/release");
+        std::fs::create_dir_all(&debug_dir).unwrap();
+        std::fs::create_dir_all(&triple_dir).unwrap();
+        std::fs::write(
+            base.join("cargo-android/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        )
+        .unwrap();
+
+        let debug_lock = debug_dir.join(".cargo-lock");
+        let triple_lock = triple_dir.join(".cargo-lock");
+        std::fs::write(&debug_lock, "").unwrap();
+        std::fs::write(&triple_lock, "").unwrap();
+
+        let ctx = ActiveContext::default();
+        let now = SystemTime::now();
+        let old = Some(now - Duration::from_secs(7200));
+
+        // Unlocked lock files must not trigger CargoLock.
+        assert!(
+            !ctx.detect_reasons(&base, &[base.join("target")], old, now)
+                .contains(&ActiveReason::CargoLock)
+        );
+        assert!(
+            !ctx.detect_reasons(&base, &[base.join("cargo-android")], old, now)
+                .contains(&ActiveReason::CargoLock)
+        );
+
+        let f_debug = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&debug_lock)
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(f_debug.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        assert!(
+            ctx.detect_reasons(&base, &[base.join("target")], old, now)
+                .contains(&ActiveReason::CargoLock)
+        );
+        drop(f_debug);
+
+        let f_triple = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&triple_lock)
+            .unwrap();
+        assert_eq!(
+            unsafe { libc::flock(f_triple.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
+        assert!(
+            ctx.detect_reasons(&base, &[base.join("cargo-android")], old, now)
+                .contains(&ActiveReason::CargoLock)
+        );
+        drop(f_triple);
+
+        assert!(
+            !ctx.detect_reasons(&base, &[base.join("cargo-android")], old, now)
+                .contains(&ActiveReason::CargoLock)
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

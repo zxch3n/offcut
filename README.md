@@ -134,7 +134,7 @@ offcut --source agents --source tmp clean --older-than 1 --yes --json
 offcut --root ~/code clean --older-than 30 --min-size 100MiB --dry-run
 ```
 
-> **Defaults for `clean`**: Filters apply to each repo as a whole (without `--preset`: combined artifact size `>= 1MiB`, newest artifact mtime `>= 180d` excluding `.DS_Store`). Active repos are skipped unless `--include-active` is passed. `--dry-run` never deletes, even with `--yes`.
+> **Defaults for `clean`**: Filters apply to each workspace as a whole (without `--preset`: combined artifact size `>= 1MiB`, newest artifact mtime `>= 180d` excluding `.DS_Store`). With `--preset` or `--older-than >= 1`, all `[active]` workspaces (including `<1h` `recent_write`) are skipped unless `--include-active` is passed. With `--older-than 0`, age-based filtering (including the `<1h` `recent_write` heuristic) is disabled, while live runtime signals (`running_process`, `cargo_lock`, `git_lock`, `current_dir`) remain skipped unless `--include-active` is passed. `--dry-run` never deletes, even with `--yes`.
 
 ## TUI keybindings
 
@@ -164,7 +164,7 @@ On the cleanup-complete screen, `c` copies any suggested follow-up commands as p
 When `--root` is omitted, `offcut` scans `[cwd]` (plus linked Git worktrees via `.git/worktrees/*/gitdir`), `/tmp` & `/var/tmp` (owned by your user UID only, verified by Git), and only specific worktree subdirectories (never top-level dotdirs containing logs, sessions, or credentials):
 
 - `[lody]`: `~/.lody/repos`, `~/.lody/security-worktrees`
-- `[gemini]`: `~/.gemini/antigravity{,-cli,-ide}/worktrees`, `~/.gemini/{sandbox,tmp}` (respects `GEMINI_CLI_HOME`)
+- `[gemini]`: `~/.gemini/antigravity{,-cli,-acp,-ide}/worktrees`, `~/.gemini/antigravity{,-cli,-acp,-ide}/brain/*/scratch` (strictly `*/scratch` only — never `.system_generated/`, `.user_uploaded/`, markdown artifacts, or `conversations/`), `~/.gemini/{sandbox,tmp}` (respects `GEMINI_CLI_HOME`)
 - `[codex]`: `~/.codex/worktrees`, `~/.codex/.tmp` (respects `CODEX_HOME`)
 - `[cursor]`: `~/.cursor/worktrees`
 - `[claude]`: `~/.claude/worktrees`, `~/.claude-worktrees`, `~/.claude-squad/worktrees`, plus repo-internal `.claude/worktrees`
@@ -195,7 +195,8 @@ The built-in list intentionally excludes stateful or user-managed directories th
 
 - **Disk accounting**: on Unix, sizes are computed from allocated physical disk blocks (`st_blocks * 512`) with `(dev, ino)` hardlink deduplication, ignoring macOS `SF_DATALESS` cloud placeholders and `.DS_Store` mtimes. On macOS, directory traversal uses `getattrlistbulk(2)` for faster scanning.
 - **Parallel deletion**: large trees are removed by a recursive Rayon walker that parallelizes sibling directories and large file groups. The decision uses the scan's entry count as well as physical bytes, because hardlink-deduplicated `pnpm` trees can report almost zero bytes while containing hundreds of thousands of entries. Deleting is metadata-bound, so macOS defaults to a modest worker count; `--threads <N>` overrides both scan and deletion parallelism.
-- **Active process detection**: inspects running processes' working directories via macOS `libproc` / Linux `/proc`, non-blocking `.cargo-lock` advisory locks, fresh `.git/index.lock` files, current working directory, and modifications `<1h`.
+- **Non-git caches in ephemeral scratch/tmp roots only**: inside `brain/*/scratch`, `~/.gemini/{sandbox,tmp}`, `~/.codex/.tmp`, `/tmp`, and `/var/tmp` (never ordinary repos or `--root`/`--cwd-only`), `offcut` also detects standalone `CARGO_TARGET_DIR` folders (verified via Cargo's `CACHEDIR.TAG` signature plus Cargo markers like `.rustc_info.json`, `.cargo-lock`, or `debug/`/`release/`) and non-git project build folders backed by an adjacent manifest (`target/` + `Cargo.toml`, `node_modules/` + `package.json`, `.next/` + `package.json` or `next.config.*`, `.build/` + `Package.swift`, `.nuxt/`, `.svelte-kit/`, `.turbo/`, `.vite/`). All non-git fingerprints are re-verified right before deletion.
+- **Active process detection**: inspects running processes' working directories via macOS `libproc` / Linux `/proc`, non-blocking `.cargo-lock` advisory locks (including `debug/.cargo-lock`, `release/.cargo-lock`, and cross-compile `<triple>/<profile>/.cargo-lock`), fresh `.git/index.lock` files, current working directory, and modifications `<1h`.
 - **Read-only Git usage**: only invokes `git check-ignore`, `git ls-files`, and `git log`; requires `git` on `PATH` and respects `.gitignore`, `.git/info/exclude`, and global excludes.
 - **Prebuilt binaries**: macOS (`arm64`, `x64`), Linux (`x64` CI-checked for `GLIBC <= 2.36`, `arm64`), and Windows (`x64`).
 - **Extra CLI options**: `--threads <N>` controls Rayon parallelism for both scanning and deletion; `offcut tui --min-size 1MiB --dry-run` customizes the TUI. Run `offcut --help` for the full reference.

@@ -1,7 +1,8 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     env,
-    path::{Path, PathBuf},
+    ffi::OsStr,
+    path::{Component, Path, PathBuf},
 };
 
 use anyhow::{Context, Result, anyhow};
@@ -100,6 +101,33 @@ pub struct ScanRoot {
     pub path: PathBuf,
     pub require_owner_uid: bool,
     pub allow_parent_git: bool,
+    /// When set, only `<path>/<session>/<nested_subdir>` directories are scanned.
+    pub nested_subdir: Option<&'static str>,
+    /// Enables fingerprint-verified non-git build cache detection under ephemeral/agent roots.
+    pub allow_non_git_artifacts: bool,
+}
+
+impl ScanRoot {
+    pub fn display_path(&self) -> PathBuf {
+        match self.nested_subdir {
+            Some(sub) => self.path.join("*").join(sub),
+            None => self.path.clone(),
+        }
+    }
+
+    pub fn matches_path(&self, target: &Path) -> bool {
+        let Ok(rel) = target.strip_prefix(&self.path) else {
+            return false;
+        };
+        match self.nested_subdir {
+            None => true,
+            Some(sub) => {
+                let mut comps = rel.components();
+                matches!(comps.next(), Some(Component::Normal(_)))
+                    && matches!(comps.next(), Some(Component::Normal(c)) if c == OsStr::new(sub))
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -115,14 +143,14 @@ impl ScanPlan {
         let mut best: Option<&ScanRoot> = None;
 
         for root in &self.attribution_roots {
-            if repo_root.starts_with(&root.path) {
+            if root.matches_path(repo_root) {
                 match best {
                     None => best = Some(root),
                     Some(prev) => {
-                        let prev_len = prev.path.as_os_str().len();
-                        let curr_len = root.path.as_os_str().len();
-                        if curr_len > prev_len
-                            || (curr_len == prev_len && prev.kind == SourceKind::Cwd)
+                        let prev_key = (prev.path.as_os_str().len(), prev.nested_subdir.is_some());
+                        let curr_key = (root.path.as_os_str().len(), root.nested_subdir.is_some());
+                        if curr_key > prev_key
+                            || (curr_key == prev_key && prev.kind == SourceKind::Cwd)
                         {
                             best = Some(root);
                         }
@@ -168,6 +196,8 @@ pub fn build_scan_plan(
                 path,
                 require_owner_uid: false,
                 allow_parent_git: true,
+                nested_subdir: None,
+                allow_non_git_artifacts: false,
             });
         }
         let attribution_roots = dedup_roots(roots);
@@ -190,6 +220,8 @@ pub fn build_scan_plan(
             path: cwd,
             require_owner_uid: false,
             allow_parent_git: true,
+            nested_subdir: None,
+            allow_non_git_artifacts: false,
         };
         return Ok(ScanPlan {
             walk_roots: vec![root.clone()],
@@ -252,107 +284,161 @@ fn env_dir(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+struct CandidateRoot {
+    kind: SourceKind,
+    path: PathBuf,
+    require_owner_uid: bool,
+    allow_parent_git: bool,
+    nested_subdir: Option<&'static str>,
+    allow_non_git_artifacts: bool,
+}
+
+impl CandidateRoot {
+    fn new(kind: SourceKind, path: PathBuf) -> Self {
+        Self {
+            kind,
+            path,
+            require_owner_uid: false,
+            allow_parent_git: false,
+            nested_subdir: None,
+            allow_non_git_artifacts: false,
+        }
+    }
+
+    fn allow_parent_git(mut self) -> Self {
+        self.allow_parent_git = true;
+        self
+    }
+
+    #[cfg(unix)]
+    fn require_owner_uid(mut self) -> Self {
+        self.require_owner_uid = true;
+        self
+    }
+
+    fn nested_subdir(mut self, subdir: &'static str) -> Self {
+        self.nested_subdir = Some(subdir);
+        self
+    }
+
+    fn allow_non_git_artifacts(mut self) -> Self {
+        self.allow_non_git_artifacts = true;
+        self
+    }
+}
+
 fn discover_default_roots(cwd: &Path) -> Vec<ScanRoot> {
-    let mut candidates: Vec<(SourceKind, PathBuf, bool, bool)> = Vec::new();
+    let mut candidates: Vec<CandidateRoot> = Vec::new();
 
     // 1. Current working directory.
-    candidates.push((SourceKind::Cwd, cwd.to_path_buf(), false, true));
+    candidates.push(CandidateRoot::new(SourceKind::Cwd, cwd.to_path_buf()).allow_parent_git());
 
     // 2. Curated AI coding agent worktree & clone subdirectories (never top-level dotdirs).
     if let Some(home) = user_home_dir() {
         // Lody
         let lody = home.join(".lody");
-        candidates.push((SourceKind::Lody, lody.join("repos"), false, false));
-        candidates.push((
+        candidates.push(CandidateRoot::new(SourceKind::Lody, lody.join("repos")));
+        candidates.push(CandidateRoot::new(
             SourceKind::Lody,
             lody.join("security-worktrees"),
-            false,
-            false,
         ));
 
         // Gemini CLI & Antigravity
         let gemini = env_dir("GEMINI_CLI_HOME").unwrap_or_else(|| home.join(".gemini"));
         for sub in [
             "antigravity-cli/worktrees",
+            "antigravity-acp/worktrees",
             "antigravity/worktrees",
             "antigravity-ide/worktrees",
-            "sandbox",
-            "tmp",
         ] {
-            candidates.push((SourceKind::Gemini, gemini.join(sub), false, false));
+            candidates.push(CandidateRoot::new(SourceKind::Gemini, gemini.join(sub)));
+        }
+        // Only `<brain>/<session>/scratch` is ever scanned; never `.system_generated/`,
+        // `.user_uploaded/`, markdown artifacts, or sibling `conversations/`.
+        for sub in [
+            "antigravity-cli/brain",
+            "antigravity-acp/brain",
+            "antigravity/brain",
+            "antigravity-ide/brain",
+        ] {
+            candidates.push(
+                CandidateRoot::new(SourceKind::Gemini, gemini.join(sub))
+                    .nested_subdir("scratch")
+                    .allow_non_git_artifacts(),
+            );
+        }
+        for sub in ["sandbox", "tmp"] {
+            candidates.push(
+                CandidateRoot::new(SourceKind::Gemini, gemini.join(sub)).allow_non_git_artifacts(),
+            );
         }
 
         // OpenAI Codex CLI & Desktop
         let codex = env_dir("CODEX_HOME").unwrap_or_else(|| home.join(".codex"));
-        candidates.push((SourceKind::Codex, codex.join("worktrees"), false, false));
-        candidates.push((SourceKind::Codex, codex.join(".tmp"), false, false));
+        candidates.push(CandidateRoot::new(
+            SourceKind::Codex,
+            codex.join("worktrees"),
+        ));
+        candidates.push(
+            CandidateRoot::new(SourceKind::Codex, codex.join(".tmp")).allow_non_git_artifacts(),
+        );
 
         // Cursor
-        candidates.push((
+        candidates.push(CandidateRoot::new(
             SourceKind::Cursor,
             home.join(".cursor/worktrees"),
-            false,
-            false,
         ));
 
         // Claude Code / Claude Desktop / Claude Squad
         let claude = env_dir("CLAUDE_CONFIG_DIR").unwrap_or_else(|| home.join(".claude"));
-        candidates.push((SourceKind::Claude, claude.join("worktrees"), false, false));
-        candidates.push((
+        candidates.push(CandidateRoot::new(
+            SourceKind::Claude,
+            claude.join("worktrees"),
+        ));
+        candidates.push(CandidateRoot::new(
             SourceKind::Claude,
             home.join(".claude-worktrees"),
-            false,
-            false,
         ));
-        candidates.push((
+        candidates.push(CandidateRoot::new(
             SourceKind::Claude,
             home.join(".claude-squad/worktrees"),
-            false,
-            false,
         ));
 
         // Windsurf
-        candidates.push((
+        candidates.push(CandidateRoot::new(
             SourceKind::Windsurf,
             home.join(".windsurf/worktrees"),
-            false,
-            false,
         ));
-        candidates.push((
+        candidates.push(CandidateRoot::new(
             SourceKind::Windsurf,
             home.join("CascadeProjects"),
-            false,
-            false,
         ));
 
         // Conductor
         let conductor =
             env_dir("CONDUCTOR_ROOT_PATH").unwrap_or_else(|| home.join("conductor/workspaces"));
-        candidates.push((SourceKind::Conductor, conductor, false, false));
+        candidates.push(CandidateRoot::new(SourceKind::Conductor, conductor));
 
         // Superset / Paradev
-        candidates.push((
+        candidates.push(CandidateRoot::new(
             SourceKind::Superset,
             home.join(".superset/worktrees"),
-            false,
-            false,
         ));
-        candidates.push((
+        candidates.push(CandidateRoot::new(
             SourceKind::Superset,
             home.join(".paradev/worktrees"),
-            false,
-            false,
         ));
 
         // T3 Code
-        candidates.push((SourceKind::T3, home.join(".t3/worktrees"), false, false));
+        candidates.push(CandidateRoot::new(
+            SourceKind::T3,
+            home.join(".t3/worktrees"),
+        ));
 
         // Emdash
-        candidates.push((
+        candidates.push(CandidateRoot::new(
             SourceKind::Emdash,
             home.join("emdash/worktrees"),
-            false,
-            false,
         ));
 
         // OpenCode
@@ -369,58 +455,68 @@ fn discover_default_roots(cwd: &Path) -> Vec<ScanRoot> {
                 }
             });
         if let Some(opencode) = opencode_base {
-            candidates.push((
+            candidates.push(CandidateRoot::new(
                 SourceKind::Opencode,
                 opencode.join("worktree"),
-                false,
-                false,
             ));
-            candidates.push((SourceKind::Opencode, opencode.join("repos"), false, false));
+            candidates.push(CandidateRoot::new(
+                SourceKind::Opencode,
+                opencode.join("repos"),
+            ));
         }
     }
 
     // Vibe Kanban worktrees inside OS temp dir (narrow subpath only; never scan all of /var/folders).
     let os_tmp = env::temp_dir();
-    candidates.push((
+    candidates.push(CandidateRoot::new(
         SourceKind::Vibe,
         os_tmp.join("vibe-kanban/worktrees"),
-        false,
-        false,
     ));
     #[cfg(unix)]
     {
-        candidates.push((
-            SourceKind::Vibe,
-            PathBuf::from("/var/tmp/vibe-kanban/worktrees"),
-            true,
-            false,
-        ));
+        candidates.push(
+            CandidateRoot::new(
+                SourceKind::Vibe,
+                PathBuf::from("/var/tmp/vibe-kanban/worktrees"),
+            )
+            .require_owner_uid(),
+        );
     }
 
     // 3. System temporary directories (strictly owner-UID filtered on Unix; never /var/folders root).
     #[cfg(unix)]
     {
-        candidates.push((SourceKind::Tmp, PathBuf::from("/tmp"), true, false));
-        candidates.push((SourceKind::Tmp, PathBuf::from("/var/tmp"), true, false));
+        candidates.push(
+            CandidateRoot::new(SourceKind::Tmp, PathBuf::from("/tmp"))
+                .require_owner_uid()
+                .allow_non_git_artifacts(),
+        );
+        candidates.push(
+            CandidateRoot::new(SourceKind::Tmp, PathBuf::from("/var/tmp"))
+                .require_owner_uid()
+                .allow_non_git_artifacts(),
+        );
     }
     #[cfg(windows)]
     {
-        candidates.push((SourceKind::Tmp, os_tmp, false, false));
+        candidates.push(CandidateRoot::new(SourceKind::Tmp, os_tmp).allow_non_git_artifacts());
     }
 
     let mut roots = Vec::new();
-    for (kind, path, require_owner_uid, allow_parent_git) in candidates {
-        if !path.is_dir() {
+    for candidate in candidates {
+        if !candidate.path.is_dir() {
             continue;
         }
-        let Ok(canon) = std::fs::canonicalize(&path) else {
+        let Ok(canon) = std::fs::canonicalize(&candidate.path) else {
             continue;
         };
         roots.push(ScanRoot {
-            kind,
+            kind: candidate.kind,
             path: canon,
-            require_owner_uid,
-            allow_parent_git,
+            require_owner_uid: candidate.require_owner_uid,
+            allow_parent_git: candidate.allow_parent_git,
+            nested_subdir: candidate.nested_subdir,
+            allow_non_git_artifacts: candidate.allow_non_git_artifacts,
         });
     }
 
@@ -428,23 +524,49 @@ fn discover_default_roots(cwd: &Path) -> Vec<ScanRoot> {
 }
 
 fn dedup_roots(roots: Vec<ScanRoot>) -> Vec<ScanRoot> {
-    let mut seen_paths: HashSet<PathBuf> = HashSet::new();
+    let mut seen_paths: HashMap<(PathBuf, Option<&'static str>), usize> = HashMap::new();
     #[cfg(unix)]
-    let mut seen_dev_ino: HashSet<(u64, u64)> = HashSet::new();
+    let mut seen_dev_ino: HashMap<(u64, u64, Option<&'static str>), usize> = HashMap::new();
 
-    let mut out = Vec::new();
+    let mut out: Vec<ScanRoot> = Vec::new();
     for root in roots {
-        if !seen_paths.insert(root.path.clone()) {
+        let path_key = (root.path.clone(), root.nested_subdir);
+        if let Some(&idx) = seen_paths.get(&path_key) {
+            if out[idx].kind == SourceKind::Cwd && root.kind != SourceKind::Cwd {
+                let allow_parent_git = out[idx].allow_parent_git || root.allow_parent_git;
+                out[idx] = ScanRoot {
+                    allow_parent_git,
+                    ..root
+                };
+            }
             continue;
         }
         #[cfg(unix)]
-        {
+        let dev_ino_key = {
             use std::os::unix::fs::MetadataExt;
-            if let Ok(meta) = std::fs::metadata(&root.path)
-                && !seen_dev_ino.insert((meta.dev(), meta.ino()))
-            {
-                continue;
+            std::fs::metadata(&root.path)
+                .ok()
+                .map(|meta| (meta.dev(), meta.ino(), root.nested_subdir))
+        };
+        #[cfg(unix)]
+        if let Some(key) = dev_ino_key
+            && let Some(&idx) = seen_dev_ino.get(&key)
+        {
+            if out[idx].kind == SourceKind::Cwd && root.kind != SourceKind::Cwd {
+                let allow_parent_git = out[idx].allow_parent_git || root.allow_parent_git;
+                out[idx] = ScanRoot {
+                    allow_parent_git,
+                    ..root
+                };
             }
+            continue;
+        }
+
+        let idx = out.len();
+        seen_paths.insert(path_key, idx);
+        #[cfg(unix)]
+        if let Some(key) = dev_ino_key {
+            seen_dev_ino.insert(key, idx);
         }
         out.push(root);
     }
@@ -454,12 +576,11 @@ fn dedup_roots(roots: Vec<ScanRoot>) -> Vec<ScanRoot> {
 fn collapse_nested_roots(roots: &[ScanRoot]) -> Vec<ScanRoot> {
     let home = user_home_dir().and_then(|h| std::fs::canonicalize(h).ok());
     let mut sorted = roots.to_vec();
-    // Shorter paths first so ancestors come before descendants.
+    // Shorter paths first (and direct roots before nested_subdir roots at equal path)
+    // so ancestors come before descendants.
     sorted.sort_by(|a, b| {
-        a.path
-            .as_os_str()
-            .len()
-            .cmp(&b.path.as_os_str().len())
+        (a.path.as_os_str().len(), a.nested_subdir.is_some())
+            .cmp(&(b.path.as_os_str().len(), b.nested_subdir.is_some()))
             .then_with(|| a.path.cmp(&b.path))
     });
 
@@ -471,8 +592,9 @@ fn collapse_nested_roots(roots: &[ScanRoot]) -> Vec<ScanRoot> {
             if home.as_deref() == Some(existing.path.as_path()) && root.kind != SourceKind::Cwd {
                 return false;
             }
-            root.path.starts_with(&existing.path)
+            existing.matches_path(&root.path)
                 && (!existing.require_owner_uid || root.require_owner_uid)
+                && (existing.allow_non_git_artifacts || !root.allow_non_git_artifacts)
         });
         if !already_covered {
             collapsed.push(root);
@@ -485,29 +607,31 @@ fn collapse_nested_roots(roots: &[ScanRoot]) -> Vec<ScanRoot> {
 mod tests {
     use super::*;
 
+    fn test_root(kind: SourceKind, path: &str) -> ScanRoot {
+        ScanRoot {
+            kind,
+            path: PathBuf::from(path),
+            require_owner_uid: false,
+            allow_parent_git: false,
+            nested_subdir: None,
+            allow_non_git_artifacts: false,
+        }
+    }
+
     #[test]
     fn classify_repo_prefers_most_specific_root() {
         let plan = ScanPlan {
             walk_roots: vec![],
             attribution_roots: vec![
                 ScanRoot {
-                    kind: SourceKind::Cwd,
-                    path: PathBuf::from("/Users/dev"),
-                    require_owner_uid: false,
                     allow_parent_git: true,
+                    ..test_root(SourceKind::Cwd, "/Users/dev")
                 },
-                ScanRoot {
-                    kind: SourceKind::Lody,
-                    path: PathBuf::from("/Users/dev/.lody/repos"),
-                    require_owner_uid: false,
-                    allow_parent_git: false,
-                },
-                ScanRoot {
-                    kind: SourceKind::Gemini,
-                    path: PathBuf::from("/Users/dev/.gemini/antigravity-cli/worktrees"),
-                    require_owner_uid: false,
-                    allow_parent_git: false,
-                },
+                test_root(SourceKind::Lody, "/Users/dev/.lody/repos"),
+                test_root(
+                    SourceKind::Gemini,
+                    "/Users/dev/.gemini/antigravity-cli/worktrees",
+                ),
             ],
             reverse_discover_worktrees: true,
             exclude_paths: vec![],
@@ -529,25 +653,131 @@ mod tests {
     }
 
     #[test]
+    fn scan_root_matches_path_and_display_path_for_brain_scratch() {
+        let root = ScanRoot {
+            nested_subdir: Some("scratch"),
+            allow_non_git_artifacts: true,
+            ..test_root(
+                SourceKind::Gemini,
+                "/Users/dev/.gemini/antigravity-cli/brain",
+            )
+        };
+
+        assert_eq!(
+            root.display_path(),
+            PathBuf::from("/Users/dev/.gemini/antigravity-cli/brain/*/scratch")
+        );
+        assert!(root.matches_path(Path::new(
+            "/Users/dev/.gemini/antigravity-cli/brain/conv-1/scratch"
+        )));
+        assert!(root.matches_path(Path::new(
+            "/Users/dev/.gemini/antigravity-cli/brain/conv-1/scratch/repo"
+        )));
+        assert!(!root.matches_path(Path::new("/Users/dev/.gemini/antigravity-cli/brain")));
+        assert!(!root.matches_path(Path::new(
+            "/Users/dev/.gemini/antigravity-cli/brain/conv-1/.system_generated"
+        )));
+        assert!(!root.matches_path(Path::new(
+            "/Users/dev/.gemini/antigravity-cli/brain/conv-1/nested/scratch"
+        )));
+    }
+
+    #[test]
+    fn classify_repo_and_collapse_handle_cwd_at_brain_dir() {
+        let cwd_brain = ScanRoot {
+            allow_parent_git: true,
+            ..test_root(SourceKind::Cwd, "/Users/dev/.gemini/antigravity-cli/brain")
+        };
+        let gemini_scratch = ScanRoot {
+            nested_subdir: Some("scratch"),
+            allow_non_git_artifacts: true,
+            ..test_root(
+                SourceKind::Gemini,
+                "/Users/dev/.gemini/antigravity-cli/brain",
+            )
+        };
+
+        let plan = ScanPlan {
+            walk_roots: vec![],
+            attribution_roots: vec![cwd_brain.clone(), gemini_scratch.clone()],
+            reverse_discover_worktrees: false,
+            exclude_paths: vec![],
+        };
+        assert_eq!(
+            plan.classify_repo(Path::new(
+                "/Users/dev/.gemini/antigravity-cli/brain/conv-1/scratch/cargo-android"
+            ))
+            .0,
+            SourceKind::Gemini
+        );
+        assert_eq!(
+            plan.classify_repo(Path::new(
+                "/Users/dev/.gemini/antigravity-cli/brain/conv-1/other"
+            ))
+            .0,
+            SourceKind::Cwd
+        );
+
+        let collapsed = collapse_nested_roots(&[cwd_brain, gemini_scratch]);
+        assert_eq!(collapsed.len(), 2);
+        assert!(collapsed.iter().any(|r| r.nested_subdir == Some("scratch")));
+    }
+
+    #[test]
+    fn dedup_roots_keeps_nested_subdir_distinct_and_upgrades_cwd() {
+        let dir =
+            std::env::temp_dir().join(format!("offcut-dedup-roots-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let canon = std::fs::canonicalize(&dir).unwrap();
+
+        let cwd_root = ScanRoot {
+            kind: SourceKind::Cwd,
+            path: canon.clone(),
+            require_owner_uid: false,
+            allow_parent_git: true,
+            nested_subdir: None,
+            allow_non_git_artifacts: false,
+        };
+        let gemini_direct = ScanRoot {
+            kind: SourceKind::Gemini,
+            path: canon.clone(),
+            require_owner_uid: false,
+            allow_parent_git: false,
+            nested_subdir: None,
+            allow_non_git_artifacts: true,
+        };
+        let gemini_scratch = ScanRoot {
+            kind: SourceKind::Gemini,
+            path: canon.clone(),
+            require_owner_uid: false,
+            allow_parent_git: false,
+            nested_subdir: Some("scratch"),
+            allow_non_git_artifacts: true,
+        };
+
+        let deduped = dedup_roots(vec![cwd_root, gemini_direct, gemini_scratch]);
+        assert_eq!(deduped.len(), 2);
+        assert_eq!(deduped[0].kind, SourceKind::Gemini);
+        assert!(deduped[0].allow_parent_git);
+        assert!(deduped[0].allow_non_git_artifacts);
+        assert_eq!(deduped[0].nested_subdir, None);
+        assert_eq!(deduped[1].kind, SourceKind::Gemini);
+        assert_eq!(deduped[1].nested_subdir, Some("scratch"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn collapse_nested_roots_avoids_duplicate_walks() {
         let roots = vec![
+            test_root(SourceKind::Lody, "/Users/dev/.lody/repos"),
             ScanRoot {
-                kind: SourceKind::Lody,
-                path: PathBuf::from("/Users/dev/.lody/repos"),
-                require_owner_uid: false,
-                allow_parent_git: false,
-            },
-            ScanRoot {
-                kind: SourceKind::Cwd,
-                path: PathBuf::from("/Users/dev/.lody/repos/a/worktrees/b"),
-                require_owner_uid: false,
                 allow_parent_git: true,
+                ..test_root(SourceKind::Cwd, "/Users/dev/.lody/repos/a/worktrees/b")
             },
             ScanRoot {
-                kind: SourceKind::Tmp,
-                path: PathBuf::from("/private/tmp"),
                 require_owner_uid: true,
-                allow_parent_git: false,
+                ..test_root(SourceKind::Tmp, "/private/tmp")
             },
         ];
         let collapsed = collapse_nested_roots(&roots);

@@ -1,6 +1,8 @@
 use std::{
     collections::HashSet,
     ffi::{OsStr, OsString},
+    fs::File,
+    io::Read,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -10,11 +12,14 @@ use std::{
 };
 
 use anyhow::{Context, Result};
+use serde::Serialize;
 
 use crate::{
     git::discover_linked_worktrees,
     sources::{ScanPlan, ScanRoot, user_home_dir},
 };
+
+const CACHEDIR_TAG_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55";
 
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DirStats {
@@ -101,11 +106,20 @@ impl ArtifactMatcher {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ArtifactKind {
+    GitIgnored,
+    CargoTargetDir,
+    EphemeralProjectArtifact,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct DiscoveredCandidate {
     pub repo_root: PathBuf,
     pub path: PathBuf,
     pub require_owner_uid: bool,
+    pub kind: ArtifactKind,
 }
 
 #[derive(Debug, Default)]
@@ -169,6 +183,8 @@ pub fn scan_plan_candidates(
                         path: wt,
                         require_owner_uid: false,
                         allow_parent_git: false,
+                        nested_subdir: None,
+                        allow_non_git_artifacts: false,
                     };
                     let state = Arc::clone(&state);
                     scope.spawn(move |scope| {
@@ -290,6 +306,8 @@ where
                             path: wt,
                             require_owner_uid: false,
                             allow_parent_git: false,
+                            nested_subdir: None,
+                            allow_non_git_artifacts: false,
                         };
                         let local_state = Arc::new(Mutex::new(DiscoveryState::default()));
                         rayon::scope(|inner| {
@@ -375,6 +393,7 @@ pub fn rescan_inside_rejected_dir(
             current_uid,
             false,
             Some(repo_root.to_path_buf()),
+            false,
             Arc::clone(&state),
         );
     });
@@ -400,6 +419,8 @@ pub fn scan_artifact_dirs(root: &Path, matcher: &ArtifactMatcher) -> Vec<PathBuf
             path: root.to_path_buf(),
             require_owner_uid: false,
             allow_parent_git: true,
+            nested_subdir: None,
+            allow_non_git_artifacts: false,
         }],
         attribution_roots: vec![],
         reverse_discover_worktrees: false,
@@ -427,6 +448,81 @@ fn scan_single_root<'scope>(
     }
 
     let root_dev = dir_device_id(&root.path);
+
+    if let Some(subdir) = root.nested_subdir {
+        let Ok(entries) = std::fs::read_dir(&root.path) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() || !file_type.is_dir() {
+                continue;
+            }
+            let session_dir = entry.path();
+            if !excludes.is_empty() && excludes.iter().any(|ex| session_dir.starts_with(ex)) {
+                continue;
+            }
+            if !passes_fs_and_uid_guards(
+                &session_dir,
+                root_dev,
+                root.require_owner_uid,
+                current_uid,
+            ) {
+                continue;
+            }
+
+            // Strictly enter only `<brain>/<session>/<subdir>`; never read sibling
+            // files or directories such as `.system_generated/` or `.user_uploaded/`.
+            let scratch_dir = session_dir.join(subdir);
+            if !excludes.is_empty() && excludes.iter().any(|ex| scratch_dir.starts_with(ex)) {
+                continue;
+            }
+            let Ok(meta) = std::fs::symlink_metadata(&scratch_dir) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            if !passes_fs_and_uid_guards(
+                &scratch_dir,
+                root_dev,
+                root.require_owner_uid,
+                current_uid,
+            ) {
+                continue;
+            }
+
+            let initial_repo = if has_dot_git(&scratch_dir) {
+                record_repo_and_worktrees(&scratch_dir, reverse_discover, &state);
+                Some(scratch_dir.clone())
+            } else {
+                None
+            };
+            let state = Arc::clone(&state);
+            let require_owner_uid = root.require_owner_uid;
+            let allow_non_git_artifacts = root.allow_non_git_artifacts;
+            scope.spawn(move |scope| {
+                scan_dir(
+                    scope,
+                    scratch_dir,
+                    matcher,
+                    excludes,
+                    None,
+                    root_dev,
+                    require_owner_uid,
+                    current_uid,
+                    reverse_discover,
+                    initial_repo,
+                    allow_non_git_artifacts,
+                    state,
+                );
+            });
+        }
+        return;
+    }
+
     let initial_repo = if has_dot_git(&root.path) {
         Some(root.path.clone())
     } else if root.allow_parent_git {
@@ -456,6 +552,7 @@ fn scan_single_root<'scope>(
         current_uid,
         reverse_discover,
         initial_repo,
+        root.allow_non_git_artifacts,
         state,
     );
 }
@@ -490,6 +587,7 @@ fn scan_dir<'scope>(
     current_uid: Option<u32>,
     reverse_discover: bool,
     current_repo: Option<PathBuf>,
+    allow_non_git_artifacts: bool,
     state: Arc<Mutex<DiscoveryState>>,
 ) {
     let entries = match std::fs::read_dir(&dir) {
@@ -545,6 +643,7 @@ fn scan_dir<'scope>(
                 repo_root: repo_root.clone(),
                 path,
                 require_owner_uid,
+                kind: ArtifactKind::GitIgnored,
             });
             continue;
         }
@@ -566,6 +665,7 @@ fn scan_dir<'scope>(
                     current_uid,
                     reverse_discover,
                     next_repo,
+                    allow_non_git_artifacts,
                     state,
                 );
             });
@@ -585,6 +685,32 @@ fn scan_dir<'scope>(
             continue;
         }
 
+        // Non-git build cache discovery is strictly restricted to ephemeral/agent scratch roots
+        // and runs only after Git repo / bare repo checks above so broken `.git` worktrees never
+        // fall back to non-git deletion.
+        if current_repo.is_none() && allow_non_git_artifacts {
+            if matcher.matches(&file_name) && is_ephemeral_project_artifact(&dir, &path) {
+                let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                guard.candidates.push(DiscoveredCandidate {
+                    repo_root: dir.clone(),
+                    path,
+                    require_owner_uid,
+                    kind: ArtifactKind::EphemeralProjectArtifact,
+                });
+                continue;
+            }
+            if matcher.matches(OsStr::new("target")) && is_standalone_cargo_target_dir(&path) {
+                let mut guard = state.lock().unwrap_or_else(|p| p.into_inner());
+                guard.candidates.push(DiscoveredCandidate {
+                    repo_root: path.clone(),
+                    path,
+                    require_owner_uid,
+                    kind: ArtifactKind::CargoTargetDir,
+                });
+                continue;
+            }
+        }
+
         let state = Arc::clone(&state);
         let next_repo = current_repo.clone();
         scope.spawn(move |scope| {
@@ -599,6 +725,7 @@ fn scan_dir<'scope>(
                 current_uid,
                 reverse_discover,
                 next_repo,
+                allow_non_git_artifacts,
                 state,
             );
         });
@@ -1298,8 +1425,125 @@ fn file_physical_bytes(meta: &std::fs::Metadata, _seen_inodes: &ShardedInodeSet)
     meta.len()
 }
 
-fn has_dot_git(path: &Path) -> bool {
+pub(crate) fn has_dot_git(path: &Path) -> bool {
     std::fs::symlink_metadata(path.join(".git")).is_ok()
+}
+
+fn is_regular_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+}
+
+fn is_regular_file(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+}
+
+fn has_regular_file_with_prefix(dir: &Path, prefix: &str) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let Ok(file_type) = entry.file_type() else {
+            return false;
+        };
+        !file_type.is_symlink()
+            && file_type.is_file()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with(prefix))
+    })
+}
+
+/// Validates whether `dir` is a standalone non-git `CARGO_TARGET_DIR` (regardless of folder name).
+///
+/// Requires a non-symlink `CACHEDIR.TAG` starting with the standard Cache Directory Tagging
+/// signature, no `.git` or project manifest in `dir`, and corroborating Cargo target markers.
+/// When the tag text explicitly says `"created by cargo"`, profile dirs (`debug/` or `release/`)
+/// suffice; for a bare standard signature without that text, strict Cargo files (`.rustc_info.json`
+/// or `.cargo-lock`) are required.
+pub fn is_standalone_cargo_target_dir(dir: &Path) -> bool {
+    if !is_regular_dir(dir) || has_dot_git(dir) {
+        return false;
+    }
+    if ["Cargo.toml", "package.json", "Package.swift"]
+        .iter()
+        .any(|m| std::fs::symlink_metadata(dir.join(m)).is_ok())
+    {
+        return false;
+    }
+
+    let tag_path = dir.join("CACHEDIR.TAG");
+    if !is_regular_file(&tag_path) {
+        return false;
+    }
+    let Ok(file) = File::open(&tag_path) else {
+        return false;
+    };
+    let mut buf = Vec::with_capacity(256);
+    if file.take(512).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    if !buf.starts_with(CACHEDIR_TAG_SIGNATURE) {
+        return false;
+    }
+
+    let tag_mentions_cargo = String::from_utf8_lossy(&buf)
+        .to_ascii_lowercase()
+        .contains("created by cargo");
+    let has_strict_cargo_marker = is_regular_file(&dir.join(".rustc_info.json"))
+        || is_regular_file(&dir.join(".cargo-lock"))
+        || is_regular_file(&dir.join("debug/.cargo-lock"))
+        || is_regular_file(&dir.join("release/.cargo-lock"));
+    let has_profile_dir =
+        is_regular_dir(&dir.join("debug")) || is_regular_dir(&dir.join("release"));
+
+    if tag_mentions_cargo {
+        has_strict_cargo_marker || has_profile_dir
+    } else {
+        has_strict_cargo_marker
+    }
+}
+
+/// Validates whether `artifact_path` is a known non-git build artifact directly inside
+/// `project_dir`, corroborated by an adjacent project manifest file. Generic names like
+/// `build/`, `dist/`, `out/`, `obj/`, `coverage/`, and `venv/` are intentionally excluded.
+pub fn is_ephemeral_project_artifact(project_dir: &Path, artifact_path: &Path) -> bool {
+    if artifact_path.parent() != Some(project_dir) {
+        return false;
+    }
+    if has_dot_git(project_dir) || has_dot_git(artifact_path) {
+        return false;
+    }
+    if !is_regular_dir(artifact_path) {
+        return false;
+    }
+
+    match artifact_path.file_name().and_then(|n| n.to_str()) {
+        Some("target") => is_regular_file(&project_dir.join("Cargo.toml")),
+        Some("node_modules") => is_regular_file(&project_dir.join("package.json")),
+        Some(".next") => {
+            is_regular_file(&project_dir.join("package.json"))
+                || has_regular_file_with_prefix(project_dir, "next.config.")
+        }
+        Some(".build") => is_regular_file(&project_dir.join("Package.swift")),
+        Some(".nuxt") => {
+            is_regular_file(&project_dir.join("package.json"))
+                || has_regular_file_with_prefix(project_dir, "nuxt.config.")
+        }
+        Some(".svelte-kit") => {
+            is_regular_file(&project_dir.join("package.json"))
+                || has_regular_file_with_prefix(project_dir, "svelte.config.")
+        }
+        Some(".turbo") => {
+            is_regular_file(&project_dir.join("package.json"))
+                || is_regular_file(&project_dir.join("turbo.json"))
+        }
+        Some(".vite") => {
+            is_regular_file(&project_dir.join("package.json"))
+                || has_regular_file_with_prefix(project_dir, "vite.config.")
+        }
+        _ => false,
+    }
 }
 
 #[cfg(test)]
@@ -1414,6 +1658,221 @@ mod tests {
         // root, a.bin, sub/, sub/deep/, sub/deep/b.bin, sub/c.bin
         assert_eq!(combined_stats.entries, 6);
         assert_eq!(a_stats.entries, 1);
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn brain_scratch_root_scans_only_scratch_subdirs_and_ignores_symlinks() {
+        let brain = make_temp_dir("offcut-brain-scratch");
+        let conv = brain.join("conv-1");
+        let scratch_repo = conv.join("scratch/my-repo");
+        fs::create_dir_all(scratch_repo.join(".git")).unwrap();
+        fs::create_dir_all(scratch_repo.join("target")).unwrap();
+        fs::create_dir_all(conv.join(".system_generated/fake/target")).unwrap();
+        fs::write(
+            conv.join(".system_generated/fake/Cargo.toml"),
+            "[package]\n",
+        )
+        .unwrap();
+        fs::create_dir_all(conv.join(".user_uploaded/proj/node_modules")).unwrap();
+        fs::write(conv.join(".user_uploaded/proj/package.json"), "{}\n").unwrap();
+        fs::write(conv.join("walkthrough.md"), "# notes\n").unwrap();
+        fs::create_dir_all(brain.join("target")).unwrap();
+        fs::write(brain.join("Cargo.toml"), "[package]\n").unwrap();
+
+        #[cfg(unix)]
+        {
+            let outside = make_temp_dir("offcut-brain-outside");
+            fs::create_dir_all(outside.join("node_modules")).unwrap();
+            fs::write(outside.join("package.json"), "{}\n").unwrap();
+            let symlink_conv = brain.join("conv-sym");
+            fs::create_dir_all(&symlink_conv).unwrap();
+            std::os::unix::fs::symlink(&outside, symlink_conv.join("scratch")).unwrap();
+
+            let plan = ScanPlan {
+                walk_roots: vec![ScanRoot {
+                    kind: crate::sources::SourceKind::Gemini,
+                    path: brain.clone(),
+                    require_owner_uid: false,
+                    allow_parent_git: false,
+                    nested_subdir: Some("scratch"),
+                    allow_non_git_artifacts: true,
+                }],
+                attribution_roots: vec![],
+                reverse_discover_worktrees: false,
+                exclude_paths: vec![],
+            };
+            let matcher = ArtifactMatcher::from_names([
+                OsString::from("target"),
+                OsString::from("node_modules"),
+            ]);
+            let found = scan_plan_candidates(&plan, &matcher);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].path, scratch_repo.join("target"));
+            assert_eq!(found[0].kind, ArtifactKind::GitIgnored);
+            let _ = fs::remove_dir_all(outside);
+        }
+
+        let _ = fs::remove_dir_all(brain);
+    }
+
+    #[test]
+    fn standalone_cargo_target_dir_fingerprinting_blocks_false_positives() {
+        let root = make_temp_dir("offcut-cargo-tag");
+        let cargo_tag = "Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n";
+        let generic_tag = "Signature: 8a477f597d28d172789f06886806bc55\n";
+
+        let valid_android = root.join("cargo-android");
+        fs::create_dir_all(valid_android.join("debug")).unwrap();
+        fs::write(valid_android.join("CACHEDIR.TAG"), cargo_tag).unwrap();
+        assert!(is_standalone_cargo_target_dir(&valid_android));
+
+        let valid_ios = root.join("cargo-ios-sim");
+        fs::create_dir_all(&valid_ios).unwrap();
+        fs::write(valid_ios.join("CACHEDIR.TAG"), cargo_tag).unwrap();
+        fs::write(valid_ios.join(".rustc_info.json"), "{}").unwrap();
+        assert!(is_standalone_cargo_target_dir(&valid_ios));
+
+        let valid_generic_with_lock = root.join("target-za");
+        fs::create_dir_all(valid_generic_with_lock.join("release")).unwrap();
+        fs::write(valid_generic_with_lock.join("CACHEDIR.TAG"), generic_tag).unwrap();
+        fs::write(valid_generic_with_lock.join("release/.cargo-lock"), "").unwrap();
+        assert!(is_standalone_cargo_target_dir(&valid_generic_with_lock));
+
+        let no_tag = root.join("no-tag");
+        fs::create_dir_all(no_tag.join("debug")).unwrap();
+        fs::write(no_tag.join(".rustc_info.json"), "{}").unwrap();
+        assert!(!is_standalone_cargo_target_dir(&no_tag));
+
+        let bad_sig = root.join("bad-sig");
+        fs::create_dir_all(bad_sig.join("debug")).unwrap();
+        fs::write(bad_sig.join("CACHEDIR.TAG"), "Signature: deadbeef\n").unwrap();
+        fs::write(bad_sig.join(".rustc_info.json"), "{}").unwrap();
+        assert!(!is_standalone_cargo_target_dir(&bad_sig));
+
+        let tag_only = root.join("tag-only");
+        fs::create_dir_all(&tag_only).unwrap();
+        fs::write(tag_only.join("CACHEDIR.TAG"), cargo_tag).unwrap();
+        assert!(!is_standalone_cargo_target_dir(&tag_only));
+
+        let generic_debug_only = root.join("generic-debug-only");
+        fs::create_dir_all(generic_debug_only.join("debug")).unwrap();
+        fs::write(generic_debug_only.join("CACHEDIR.TAG"), generic_tag).unwrap();
+        assert!(!is_standalone_cargo_target_dir(&generic_debug_only));
+
+        let with_manifest = root.join("with-manifest");
+        fs::create_dir_all(with_manifest.join("debug")).unwrap();
+        fs::write(with_manifest.join("CACHEDIR.TAG"), cargo_tag).unwrap();
+        fs::write(with_manifest.join("Cargo.toml"), "[package]\n").unwrap();
+        assert!(!is_standalone_cargo_target_dir(&with_manifest));
+
+        let with_git = root.join("with-git");
+        fs::create_dir_all(with_git.join("debug")).unwrap();
+        fs::create_dir_all(with_git.join(".git")).unwrap();
+        fs::write(with_git.join("CACHEDIR.TAG"), cargo_tag).unwrap();
+        assert!(!is_standalone_cargo_target_dir(&with_git));
+
+        #[cfg(unix)]
+        {
+            let tag_target = root.join("real-tag");
+            fs::write(&tag_target, cargo_tag).unwrap();
+            let sym_tag = root.join("sym-tag");
+            fs::create_dir_all(sym_tag.join("debug")).unwrap();
+            std::os::unix::fs::symlink(&tag_target, sym_tag.join("CACHEDIR.TAG")).unwrap();
+            assert!(!is_standalone_cargo_target_dir(&sym_tag));
+        }
+
+        // Must NOT match under an ordinary root where `allow_non_git_artifacts == false`.
+        let matcher = ArtifactMatcher::from_names([OsString::from("target")]);
+        assert!(scan_artifact_dirs(&root, &matcher).is_empty());
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn ephemeral_project_artifacts_require_manifest_and_opt_in_root() {
+        let root = make_temp_dir("offcut-ephemeral-proj");
+
+        let rust_proj = root.join("downstream-rust/rust");
+        fs::create_dir_all(rust_proj.join("target")).unwrap();
+        fs::write(rust_proj.join("Cargo.toml"), "[package]\n").unwrap();
+
+        let node_proj = root.join("rp-check");
+        fs::create_dir_all(node_proj.join("node_modules")).unwrap();
+        fs::create_dir_all(node_proj.join("build")).unwrap();
+        fs::create_dir_all(node_proj.join("dist")).unwrap();
+        fs::write(node_proj.join("package.json"), "{}\n").unwrap();
+
+        let next_proj = root.join("next-only-config");
+        fs::create_dir_all(next_proj.join(".next")).unwrap();
+        fs::write(next_proj.join("next.config.mjs"), "export default {}\n").unwrap();
+
+        let swift_proj = root.join("swift-tool");
+        fs::create_dir_all(swift_proj.join(".build")).unwrap();
+        fs::write(
+            swift_proj.join("Package.swift"),
+            "// swift-tools-version:5.9\n",
+        )
+        .unwrap();
+
+        let unmanifested = root.join("random");
+        fs::create_dir_all(unmanifested.join("target")).unwrap();
+        fs::create_dir_all(unmanifested.join("node_modules")).unwrap();
+
+        // Broken git worktree inside scratch must NEVER fall back to non-git rules.
+        let broken_wt = root.join("broken-wt");
+        fs::create_dir_all(broken_wt.join("node_modules")).unwrap();
+        fs::write(broken_wt.join("package.json"), "{}\n").unwrap();
+        fs::write(broken_wt.join(".git"), "gitdir: /nonexistent\n").unwrap();
+
+        let matcher = ArtifactMatcher::from_names([
+            OsString::from("target"),
+            OsString::from("node_modules"),
+            OsString::from(".next"),
+            OsString::from(".build"),
+            OsString::from("build"),
+            OsString::from("dist"),
+        ]);
+
+        // Disabled on ordinary roots.
+        assert!(
+            scan_artifact_dirs(&root, &matcher)
+                .into_iter()
+                .all(|p| p == broken_wt.join("node_modules"))
+        );
+
+        let plan = ScanPlan {
+            walk_roots: vec![ScanRoot {
+                kind: crate::sources::SourceKind::Gemini,
+                path: root.clone(),
+                require_owner_uid: false,
+                allow_parent_git: false,
+                nested_subdir: None,
+                allow_non_git_artifacts: true,
+            }],
+            attribution_roots: vec![],
+            reverse_discover_worktrees: false,
+            exclude_paths: vec![],
+        };
+        let found = scan_plan_candidates(&plan, &matcher);
+        let non_git: Vec<PathBuf> = found
+            .iter()
+            .filter(|c| c.kind == ArtifactKind::EphemeralProjectArtifact)
+            .map(|c| c.path.clone())
+            .collect();
+        assert_eq!(
+            non_git,
+            vec![
+                rust_proj.join("target"),
+                next_proj.join(".next"),
+                node_proj.join("node_modules"),
+                swift_proj.join(".build"),
+            ]
+        );
+        assert!(found.iter().any(
+            |c| c.path == broken_wt.join("node_modules") && c.kind == ArtifactKind::GitIgnored
+        ));
 
         let _ = fs::remove_dir_all(root);
     }
